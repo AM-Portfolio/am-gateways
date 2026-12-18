@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY . .
+RUN python -c "assert 1 + 2 == 2, 'intentional pilot failure: 1+2 should be 3'"
 
 # Shared library is already inside this repo at ./shared/
 # No need to copy from a parent context.
