@@ -21,10 +21,11 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: AM-Portfolio/am-pipelines/.github/workflows/central-build-publish-contabo.yml@main
+    uses: AM-Portfolio/am-pipelines/.github/workflows/central-build-publish-contabo.yml@fix/notify-dev-agent-ua
     with:
       language: "python"
       working_directory: "api-gateway"
       image_name: "am-api-gateway"
       build_context: "."
+      pipelines_ref: "fix/notify-dev-agent-ua"
     secrets: inherit
