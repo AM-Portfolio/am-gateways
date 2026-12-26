@@ -12,10 +12,45 @@ Security hardening (v2.1):
 """
 
 import os
+import re
 import sys
 import time
 import logging
 from pathlib import Path
+
+_QUERY_IN_LOG_RE = re.compile(r"\?[^\s\"']+")
+
+
+class _StripQueryFilter(logging.Filter):
+    """Ensure uvicorn/httpx logs never emit raw query parameters."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "?" in record.msg:
+            record.msg = _QUERY_IN_LOG_RE.sub("?[REDACTED]", record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    _QUERY_IN_LOG_RE.sub("?[REDACTED]", a) if isinstance(a, str) and "?" in a else a
+                    for a in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (_QUERY_IN_LOG_RE.sub("?[REDACTED]", v) if isinstance(v, str) and "?" in v else v)
+                    for k, v in record.args.items()
+                }
+        return True
+
+
+def _install_log_query_redaction() -> None:
+    flt = _StripQueryFilter()
+    for name in ("uvicorn.access", "httpx", "httpcore"):
+        lg = logging.getLogger(name)
+        if not any(isinstance(f, _StripQueryFilter) for f in lg.filters):
+            lg.addFilter(flt)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+_install_log_query_redaction()
 
 import httpx
 from dotenv import load_dotenv
@@ -287,10 +322,26 @@ async def dynamic_proxy(
                 extra={"user_id": current_user.user_id},
             )
 
+        _FORWARDED_RESPONSE_HEADERS = frozenset(
+            {
+                "cache-control",
+                "pragma",
+                "expires",
+                "retry-after",
+                "x-request-id",
+                "x-correlation-id",
+                "content-disposition",
+            }
+        )
+        forwarded_headers = {
+            k: v for k, v in response.headers.items() if k.lower() in _FORWARDED_RESPONSE_HEADERS
+        }
+
         return Response(
             content=response.content,
             status_code=response.status_code,
             media_type=response.headers.get("content-type"),
+            headers=forwarded_headers,
         )
 
     except httpx.ConnectError:
@@ -300,7 +351,7 @@ async def dynamic_proxy(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("[PROXY] Unexpected error proxying to %s: %s", service_name, exc, exc_info=True)
+        logger.error("[PROXY] Unexpected error proxying to %s (%s)", service_name, type(exc).__name__)
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
@@ -361,8 +412,13 @@ async def dynamic_direct_proxy(
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    # Fix 10: log full detail internally, return nothing sensitive externally
-    logger.error("Unhandled exception: %s", exc, exc_info=True, extra={"path": str(request.url)})
+    # Fix 10: never log raw URL query strings or exception text with URLs
+    logger.error(
+        "Unhandled exception: %s",
+        type(exc).__name__,
+        exc_info=True,
+        extra={"path": request.url.path},
+    )
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error"},
@@ -371,4 +427,4 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8080, reload=True, log_config=None)
+    uvicorn.run(app, host="0.0.0.0", port=8080, reload=True, log_config=None, access_log=False)

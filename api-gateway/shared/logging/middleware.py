@@ -2,12 +2,78 @@
 FastAPI middleware for automatic logging correlation and request tracking
 """
 
+import re
 import time
 import uuid
 from typing import Callable, Optional
 from fastapi import FastAPI, Request, Response
-from fastapi.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
+
+_SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "client_code",
+        "clientcode",
+        "pan",
+        "pan_no",
+        "pg_bank_refno",
+        "order_id",
+        "order_ids",
+        "order_no",
+        "member_unique_ids",
+        "sip_reg_nos",
+        "account_no",
+        "remitter_account_no",
+        "token",
+        "secret",
+        "code",
+        "auth",
+        "mobile",
+        "email",
+    }
+)
+_SENSITIVE_HEADER_KEYS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-email",
+        "x-user-email",
+        "x-gateway-secret",
+        "x-mf-internal-ops",
+        "x-api-key",
+    }
+)
+
+
+def _is_ops_path(path: str) -> bool:
+    norm = str(path or "").lower()
+    return "/ops/" in norm or norm.endswith("/ops")
+
+
+def _safe_url(request: Request) -> str:
+    return f"{request.url.scheme}://{request.url.netloc}{request.url.path}"
+
+
+def _sanitize_query_params(request: Request) -> tuple[object, list[str]]:
+    keys = sorted(set(request.query_params.keys()))
+    if _is_ops_path(request.url.path):
+        return "[REDACTED_OPS_PATH]", keys
+    cleaned: dict[str, str] = {}
+    for k, v in request.query_params.items():
+        kl = k.lower()
+        if kl in _SENSITIVE_QUERY_KEYS or kl.endswith(("_pan", "_token", "_secret")):
+            cleaned[k] = "[REDACTED]"
+        else:
+            cleaned[k] = v
+    return cleaned, keys
+
+
+def _sanitize_headers(headers) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in dict(headers).items():
+        out[k] = "[REDACTED]" if k.lower() in _SENSITIVE_HEADER_KEYS else v
+    return out
 
 from .logger import (
     set_correlation_context,
@@ -100,18 +166,21 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         except Exception as e:
             # Calculate timing for error case
             duration_ms = (time.time() - start_time) * 1000
-            
-            # Log error
+            sanitized_qp, qp_keys = _sanitize_query_params(request)
+
+            # Log error without raw query strings or PII
             self.logger.error(
-                f"Request failed: {str(e)}",
+                f"Request failed: {type(e).__name__}",
                 extra={
                     "method": request.method,
-                    "url": str(request.url),
+                    "url": _safe_url(request),
+                    "path": request.url.path,
+                    "query_params": sanitized_qp,
+                    "query_param_keys": qp_keys,
                     "duration_ms": round(duration_ms, 2),
                     "correlation_id": correlation_id_val,
                     "request_id": request_id_val,
                     "user_id": user_id_val,
-                    "error": str(e),
                     "error_type": type(e).__name__
                 },
                 exc_info=True
@@ -130,20 +199,22 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         # Extract client info
         client_ip = self._get_client_ip(request)
         user_agent = request.headers.get("user-agent", "")
+        sanitized_qp, qp_keys = _sanitize_query_params(request)
         
         self.logger.info(
             f"Incoming {request.method} {request.url.path}",
             extra={
                 "method": request.method,
-                "url": str(request.url),
+                "url": _safe_url(request),
                 "path": request.url.path,
-                "query_params": dict(request.query_params),
+                "query_params": sanitized_qp,
+                "query_param_keys": qp_keys,
                 "client_ip": client_ip,
                 "user_agent": user_agent,
                 "content_length": content_length,
                 "correlation_id": correlation_id_val,
                 "request_id": request_id_val,
-                "headers": dict(request.headers) if len(request.headers) < 20 else "truncated"
+                "headers": _sanitize_headers(request.headers) if len(request.headers) < 20 else "truncated"
             }
         )
     
@@ -171,13 +242,13 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         
         log_extra = {
             "method": request.method,
-            "url": str(request.url),
+            "url": _safe_url(request),
             "path": request.url.path,
             "status_code": response.status_code,
             "duration_ms": round(duration_ms, 2),
             "correlation_id": correlation_id_val,
             "request_id": request_id_val,
-            "response_headers": dict(response.headers) if len(response.headers) < 10 else "truncated"
+            "response_headers": _sanitize_headers(response.headers) if len(response.headers) < 10 else "truncated"
         }
         
         # Add performance categorization

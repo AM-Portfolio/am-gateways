@@ -28,11 +28,24 @@ This module pro        # Create base log structure
 
 import logging
 import json
+import re
 import sys
 import os
 import uuid
 import time
 import functools
+
+_LOG_QUERY_RE = re.compile(r"\?[^\s\"']+")
+_LOG_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_LOG_PAN_RE = re.compile(r"\b([A-Z]{5}\d{4}[A-Z])\b")
+
+
+def _redact_log_text(text: str | None) -> str | None:
+    if text is None:
+        return None
+    cleaned = _LOG_QUERY_RE.sub("?[REDACTED]", str(text))
+    cleaned = _LOG_EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
+    return _LOG_PAN_RE.sub("[REDACTED_PAN]", cleaned)
 from typing import Any, Dict, Optional, Union, List
 from datetime import datetime
 from contextvars import ContextVar
@@ -175,7 +188,7 @@ class EnhancedJSONFormatter(logging.Formatter):
             "timestamp": datetime.utcnow().isoformat() + "Z",
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _redact_log_text(record.getMessage()),
             "service": self.service_name,
             "environment": self.config.environment,
             "module": getattr(record, 'module', ''),
@@ -202,12 +215,12 @@ class EnhancedJSONFormatter(logging.Formatter):
         if hasattr(record, 'performance_data'):
             log_entry["performance"] = record.performance_data
         
-        # Add exception info if present
+        # Add exception info if present (always redact URL query strings / PII)
         if record.exc_info:
             log_entry["exception"] = {
                 "type": record.exc_info[0].__name__ if record.exc_info[0] else None,
-                "message": str(record.exc_info[1]) if record.exc_info[1] else None,
-                "traceback": self.formatException(record.exc_info)
+                "message": _redact_log_text(str(record.exc_info[1])) if record.exc_info[1] else None,
+                "traceback": _redact_log_text(self.formatException(record.exc_info))
             }
         
         # Add extra fields from record (custom context)
@@ -246,7 +259,7 @@ class StructuredFormatter(logging.Formatter):
         # Base format
         base_msg = (
             f"[{timestamp}] {record.levelname:8} "
-            f"{self.service_name}:{record.name} - {record.getMessage()}"
+            f"{self.service_name}:{record.name} - {_redact_log_text(record.getMessage())}"
         )
         
         # Add context if available
@@ -269,7 +282,7 @@ class StructuredFormatter(logging.Formatter):
         
         # Add exception if present
         if record.exc_info:
-            base_msg += "\n" + self.formatException(record.exc_info)
+            base_msg += "\n" + (_redact_log_text(self.formatException(record.exc_info)) or "")
         
         return base_msg
 
