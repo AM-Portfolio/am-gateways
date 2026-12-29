@@ -1,4 +1,4 @@
-﻿import sys, os
+import sys, os
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -12,7 +12,7 @@ from app.main import app
 
 @pytest.fixture
 def client():
-    return TestClient(app)
+    return TestClient(app, headers={"Authorization": "Bearer test-user"})
 
 
 # ─── 1. Health Checks ─────────────────────────────────────────────────────────

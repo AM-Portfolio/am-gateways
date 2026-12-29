@@ -28,11 +28,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
+from app.auth import AuthError, Principal, authenticate
 from app.subscription_client import (
     QuotaExceeded,
     SubscriptionUnavailable,
     check_ai_chat_quota,
-    extract_user_id,
     meter_ai_chat_tokens,
     new_idempotency_key,
     parse_tokens_used_from_chat_body,
@@ -97,6 +97,58 @@ def _header(request: Request, *names: str) -> str | None:
         if val and val.strip():
             return val.strip()
     return None
+
+
+# ─── Authentication (verified JWT, fail closed) ──────────────────────────────
+
+async def _principal(request: Request) -> Principal:
+    """Verify the bearer token and return the identity bound from its claims."""
+    try:
+        return await authenticate(_header(request, "authorization", "Authorization"))
+    except AuthError as exc:
+        logger.warning(
+            "auth rejected: reason=%s path=%s status=%s", exc.reason, request.url.path, exc.status_code
+        )
+        if exc.status_code == 503:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "AUTH_UNAVAILABLE", "message": "Authentication is temporarily unavailable"},
+            ) from exc
+        code = "TOKEN_EXPIRED" if exc.reason == "token_expired" else "UNAUTHORIZED"
+        raise HTTPException(
+            status_code=401,
+            detail={"code": code, "message": "A valid bearer token is required"},
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        ) from exc
+
+
+def _bind_body_identity(raw: bytes, principal: Principal) -> bytes:
+    """Force the verified subject into the JSON body; any client-supplied id is discarded."""
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Request body must be valid JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    supplied = {str(data[k]) for k in ("userId", "user_id") if data.get(k) not in (None, "")}
+    if supplied - {principal.sub}:
+        logger.warning("client-supplied userId ignored (does not match verified subject)")
+    data["userId"] = principal.sub
+    data["user_id"] = principal.sub
+    return json.dumps(data).encode("utf-8")
+
+
+def _bind_query_identity(query: str, principal: Principal) -> str:
+    """Same rule for GET/query-string callers (e.g. SSE): drop client ids, set the verified one."""
+    from urllib.parse import parse_qsl, urlencode
+
+    pairs = [
+        (k, v)
+        for k, v in parse_qsl(query, keep_blank_values=True)
+        if k.lower() not in {"userid", "user_id"}
+    ]
+    pairs.append(("user_id", principal.sub))
+    return urlencode(pairs)
 
 
 # ─── Inbound Edge GuardRail ───────────────────────────────────────────────────
@@ -177,11 +229,12 @@ async def chat_proxy(request: Request) -> Response:
     if not AI_CHAT_ENABLED:
         raise HTTPException(status_code=503, detail="AI chat is currently disabled by feature flag.")
 
-    body = await request.body()
+    principal = await _principal(request)
+    body = _bind_body_identity(await request.body(), principal)
     request_id = _header(request, "x-request-id", "X-Request-Id") or str(uuid.uuid4())
     session_id = _header(request, "x-session-id", "X-Session-Id") or str(uuid.uuid4())
     auth = _header(request, "authorization", "Authorization")
-    user_id = extract_user_id(auth, body) or "anonymous"
+    user_id = principal.sub
     turn_key = new_idempotency_key(f"ai-chat-{user_id}")
 
     blocked, reason = _check_edge_guardrail(body, request_id)
@@ -261,11 +314,14 @@ async def chat_stream_proxy(request: Request) -> Response:
     if not AI_STREAMING_ENABLED:
         raise HTTPException(status_code=503, detail="AI streaming is disabled by feature flag.")
 
+    principal = await _principal(request)
     request_id = _header(request, "x-request-id", "X-Request-Id") or str(uuid.uuid4())
     session_id = _header(request, "x-session-id", "X-Session-Id") or str(uuid.uuid4())
-    body = await request.body() if request.method == "POST" else None
+    body = (
+        _bind_body_identity(await request.body(), principal) if request.method == "POST" else None
+    )
     auth = _header(request, "authorization", "Authorization")
-    user_id = extract_user_id(auth, body) or "anonymous"
+    user_id = principal.sub
     turn_key = new_idempotency_key(f"ai-stream-{user_id}")
 
     if body:
@@ -317,8 +373,8 @@ async def chat_stream_proxy(request: Request) -> Response:
             headers={"X-Trace-Id": request_id, "X-Session-Id": session_id},
         )
 
-    query = f"?{request.url.query}" if request.url.query else ""
-    url = f"{FINANCE_AGENT_BASE_URL}{STREAM_PATH}{query}"
+    bound_query = _bind_query_identity(request.url.query, principal)
+    url = f"{FINANCE_AGENT_BASE_URL}{STREAM_PATH}?{bound_query}"
 
     headers = {
         "Accept": "text/event-stream",
@@ -443,6 +499,7 @@ async def _proxy_user_platform(
     *,
     rewrite_body: bytes | None = None,
 ) -> Response:
+    await _principal(request)
     if not USER_PLATFORM_URL:
         raise HTTPException(status_code=503, detail="User platform is not configured")
     auth = _require_user_bearer(request)
@@ -507,6 +564,7 @@ async def delete_session(session_id: str, request: Request) -> Response:
 @app.post("/v1/ai/feedback")
 @app.post("/api/v1/ai/feedback")
 async def feedback_proxy(request: Request) -> Response:
+    await _principal(request)
     body = _normalize_feedback_body(await request.body())
     if USER_PLATFORM_URL:
         return await _proxy_user_platform(request, "/feedback", rewrite_body=body)
@@ -520,6 +578,7 @@ async def feedback_proxy(request: Request) -> Response:
 @app.post("/api/v1/ai/actions/confirm")
 async def confirm_action(payload: dict, request: Request) -> dict[str, Any]:
     """Phase 4 HITL action confirmation endpoint. Forwards to agent when reachable."""
+    await _principal(request)
     confirm_token = payload.get("confirmToken")
     if not confirm_token:
         raise HTTPException(status_code=400, detail="Missing confirmToken in payload")
@@ -554,6 +613,7 @@ async def confirm_action(payload: dict, request: Request) -> dict[str, Any]:
 @app.api_route("/mcp/{subpath:path}", methods=["GET", "POST"])
 async def mcp_proxy(request: Request, subpath: str = "") -> Response:
     """Stream authenticated MCP SSE traffic."""
+    await _principal(request)
     suffix = f"/{subpath}" if subpath else ""
     query = f"?{request.url.query}" if request.url.query else ""
     url = f"{FINANCE_AGENT_BASE_URL}{MCP_PATH}{suffix}{query}"

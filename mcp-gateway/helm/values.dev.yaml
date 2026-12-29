@@ -14,6 +14,10 @@ env:
   # (SUBSCRIPTION_CLIENT_SECRET) comes from Vault via the CSI mapping below, never from values.
   SUBSCRIPTION_CLIENT_ID: "am-gateway-client"
   KEYCLOAK_TOKEN_URL: "https://auth.asrax.in/realms/am-dev-realm/protocol/openid-connect/token"
+  # Inbound JWT verification (fail closed). Dev realm only; the stale Vault OIDC_* values are not used.
+  OIDC_ISSUER: "https://auth.asrax.in/realms/am-dev-realm"
+  OIDC_AUDIENCE: "account"
+  OIDC_ALLOWED_AZP: "am-web-client,am-android-client,am-ios-client"
   CORS_ORIGINS: "https://am-dev.asrax.in,http://localhost:9000,http://127.0.0.1:9000"
 
 ingress:
