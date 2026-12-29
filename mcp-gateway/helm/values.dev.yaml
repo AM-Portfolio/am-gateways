@@ -4,9 +4,16 @@ replicaCount: 1
 
 env:
   APP_ENV: dev
-  FINANCE_AGENT_BASE_URL: "http://am-fin-agent.am-apps-dev.svc.cluster.local:8080"
+  # Dev Service names carry the -dev suffix (base values.yaml defaults omit it and fail DNS).
+  FINANCE_AGENT_BASE_URL: "http://am-fin-agent-dev.am-agents-dev.svc.cluster.local:8101"
   FINANCE_AGENT_CHAT_PATH: "/api/v1/ai/chat"
   FINANCE_AGENT_MCP_PATH: "/ai/mcp"
+  USER_PLATFORM_URL: "http://am-user-platform-dev.am-apps-dev.svc.cluster.local:8080"
+  SUBSCRIPTION_SERVICE_URL: "http://am-subscription-dev.am-apps-dev.svc.cluster.local:8080"
+  # Token metering / quota: service-account client in am-dev-realm. The client secret
+  # (SUBSCRIPTION_CLIENT_SECRET) comes from Vault via the CSI mapping below, never from values.
+  SUBSCRIPTION_CLIENT_ID: "am-gateway-client"
+  KEYCLOAK_TOKEN_URL: "https://auth.asrax.in/realms/am-dev-realm/protocol/openid-connect/token"
   CORS_ORIGINS: "https://am-dev.asrax.in,http://localhost:9000,http://127.0.0.1:9000"
 
 ingress:
